@@ -1,0 +1,129 @@
+# Azure Pipelines - Windows build for Winhance
+#
+# WinUI 3 has no cross-platform toolchain (XamlCompiler.exe and cswinrt.exe are
+# Windows PE binaries), so a Windows agent is mandatory. This mirrors the repo's
+# own release path in extras/build-and-package.ps1:
+#
+#   msbuild src\Winhance.UI\Winhance.UI.csproj /t:Publish /p:Configuration=Release /p:Platform=x64
+#
+# Publish output:
+#   src\Winhance.UI\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\publish
+#
+# Used instead of GitHub Actions because the GitHub account hitting this repo
+# is locked for billing, which blocks every workflow run.
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: windows-latest
+
+variables:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  TFM: net10.0-windows10.0.19041.0
+  PUBLISH_DIR: src/Winhance.UI/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish
+
+stages:
+  - stage: Test
+    displayName: Core tests
+    jobs:
+      - job: CoreTests
+        displayName: dotnet test (Winhance.Core.Tests)
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+
+          # global.json pins 10.0.102 with rollForward=latestPatch, so the agent
+          # must have that exact patch band. A bare image SDK in another band
+          # (10.0.4xx) makes every dotnet/msbuild call fail to resolve the SDK.
+          - task: UseDotNet@2
+            displayName: Install .NET SDK 10.0.102
+            inputs:
+              packageType: sdk
+              version: 10.0.102
+              includePreviewVersions: false
+
+          - pwsh: dotnet --version
+            displayName: Show SDK version
+
+          - pwsh: dotnet test tests/Winhance.Core.Tests/Winhance.Core.Tests.csproj -c Release --nologo
+            displayName: Run Core tests
+
+  - stage: Build
+    displayName: Publish portable app
+    dependsOn: Test
+    jobs:
+      - job: Publish
+        displayName: msbuild /t:Publish (Release, x64, self-contained)
+        timeoutInMinutes: 60
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: Install .NET SDK 10.0.102
+            inputs:
+              packageType: sdk
+              version: 10.0.102
+              includePreviewVersions: false
+
+          - pwsh: |
+              dotnet --version
+              $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+              if (-not (Test-Path $vswhere)) { throw "vswhere not found - no Visual Studio on this agent" }
+              & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+            displayName: Show toolchain
+
+          # VSBuild locates the VS MSBuild for us; msbuildArgs keep the exact
+          # target/property set the repo's own packaging script uses. Publish,
+          # not Build: the app is shipped from the publish folder.
+          - task: VSBuild@1
+            displayName: Publish Winhance.UI
+            inputs:
+              solution: src/Winhance.UI/Winhance.UI.csproj
+              configuration: Release
+              platform: x64
+              msbuildArgs: /t:Publish /restore /v:m /nologo
+
+          # build-and-package.ps1 guards against a publish that silently drops
+          # files the app needs at runtime (.pri, per-page .xbf, assets); the
+          # symptom is an app that dies on its first window.
+          - pwsh: |
+              $ErrorActionPreference = 'Stop'
+              $publish = "$(PUBLISH_DIR)"
+              if (-not (Test-Path $publish)) { throw "Publish folder missing: $publish" }
+
+              foreach ($file in @('Winhance.exe', 'Winhance.dll')) {
+                if (-not (Test-Path (Join-Path $publish $file))) { throw "Missing $file in publish output" }
+              }
+
+              $xbf = @(Get-ChildItem -Path $publish -Filter *.xbf -Recurse -File)
+              if ($xbf.Count -eq 0) { throw "No .xbf files in publish output - XAML pages would fail at runtime" }
+
+              $pri = @(Get-ChildItem -Path $publish -Filter *.pri -Recurse -File)
+              if ($pri.Count -eq 0) { throw "No .pri file in publish output - resources would fail at runtime" }
+
+              $sizeMb = [math]::Round(((Get-ChildItem -Path $publish -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+              Write-Host "Publish OK: $($xbf.Count) .xbf, $($pri.Count) .pri, $sizeMb MB"
+              Write-Host "##vso[task.setvariable variable=publishSizeMb]$sizeMb"
+            displayName: Verify publish output
+
+          - task: PublishPipelineArtifact@1
+            displayName: Upload portable app
+            inputs:
+              targetPath: $(PUBLISH_DIR)
+              artifact: Winhance-portable-x64
+              publishLocation: pipeline
+
+          - pwsh: |
+              Write-Host "Publish size: $(publishSizeMb) MB"
+              Write-Host "Commit: $(Build.SourceVersion)"
+              Write-Host "Artifact: Winhance-portable-x64"
+            displayName: Summary

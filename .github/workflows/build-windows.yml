@@ -1,0 +1,125 @@
+name: Build (Windows)
+
+# Builds Winhance on a Windows runner and publishes the portable app as an
+# artifact. WinUI 3 has no cross-platform toolchain (XamlCompiler.exe and
+# cswinrt.exe are Windows PE binaries), so a Windows runner is the only way to
+# produce a runnable build.
+#
+# Mirrors the repo's own release path in extras/build-and-package.ps1:
+#   msbuild src\Winhance.UI\Winhance.UI.csproj /t:Publish /p:Configuration=Release /p:Platform=x64
+# Output: src\Winhance.UI\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\publish
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  TFM: net10.0-windows10.0.19041.0
+  PUBLISH_DIR: src/Winhance.UI/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish
+
+jobs:
+  test-core:
+    name: Core tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # global.json pins 10.0.102 with rollForward=latestPatch, so install
+      # anything inside the 10.0.1xx band; a bare runner SDK in another band
+      # (10.0.4xx) would make every dotnet/msbuild invocation fail to resolve.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.1xx'
+
+      - name: Show SDK version
+        run: dotnet --version
+
+      - name: dotnet test (Winhance.Core.Tests)
+        run: dotnet test tests/Winhance.Core.Tests/Winhance.Core.Tests.csproj -c Release --nologo
+
+  build:
+    name: Publish portable app
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.1xx'
+
+      # Provides the VS MSBuild (plus the VC tools the WinUI XAML/MRT targets
+      # need) on PATH as `msbuild`.
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Show toolchain
+        run: |
+          dotnet --version
+          msbuild -version -nologo
+
+      - name: Publish (Release, x64, self-contained)
+        run: >
+          msbuild src\Winhance.UI\Winhance.UI.csproj
+          /t:Publish
+          /p:Configuration=Release
+          /p:Platform=x64
+          -restore
+          /v:m
+          /nologo
+
+      # build-and-package.ps1 guards against a publish that silently drops
+      # files the app needs at runtime (.pri, per-page .xbf, assets) - the
+      # result is an app that dies on its first window.
+      - name: Verify publish output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = "$env:PUBLISH_DIR"
+          if (-not (Test-Path $publish)) { throw "Publish folder missing: $publish" }
+
+          $required = @('Winhance.exe', 'Winhance.dll')
+          foreach ($file in $required) {
+            if (-not (Test-Path (Join-Path $publish $file))) { throw "Missing $file in publish output" }
+          }
+
+          $xbf = @(Get-ChildItem -Path $publish -Filter *.xbf -Recurse -File)
+          if ($xbf.Count -eq 0) { throw "No .xbf files in publish output - XAML pages would fail at runtime" }
+
+          $pri = @(Get-ChildItem -Path $publish -Filter *.pri -Recurse -File)
+          if ($pri.Count -eq 0) { throw "No .pri file in publish output - resources would fail at runtime" }
+
+          $sizeMb = [math]::Round(((Get-ChildItem -Path $publish -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+          Write-Host "Publish OK: $($xbf.Count) .xbf, $($pri.Count) .pri, $sizeMb MB"
+
+          "publish-size-mb=$sizeMb" >> $env:GITHUB_OUTPUT
+        id: verify
+
+      - name: Upload portable app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winhance-portable-x64-${{ github.sha }}
+          path: ${{ env.PUBLISH_DIR }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        run: |
+          echo "### Winhance portable build" >> $env:GITHUB_STEP_SUMMARY
+          echo "" >> $env:GITHUB_STEP_SUMMARY
+          echo "- Commit: \`${{ github.sha }}\`" >> $env:GITHUB_STEP_SUMMARY
+          echo "- Size: ${{ steps.verify.outputs.publish-size-mb }} MB" >> $env:GITHUB_STEP_SUMMARY
+          echo "- Artifact: \`Winhance-portable-x64-${{ github.sha }}\`" >> $env:GITHUB_STEP_SUMMARY
+          echo "" >> $env:GITHUB_STEP_SUMMARY
+          echo "Unzip the artifact and run \`Winhance.exe\` on Windows 10/11 x64." >> $env:GITHUB_STEP_SUMMARY
+        shell: pwsh
